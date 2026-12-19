@@ -9,7 +9,15 @@ def _db_url():
     url = os.getenv("TURSO_URL", "").strip()
     if not url:
         raise RuntimeError("Не задан TURSO_URL.")
-    # Turso обычно выдаёт libsql://...; SDK поддерживает libsql:// и https://.
+    # Используем HTTPS вместо WebSocket: libsql:// в libsql-client
+    # автоматически превращается в wss://, а на этом endpoint handshake
+    # возвращает HTTP 400. HTTPS-транспорт поддерживается тем же SDK.
+    if url.startswith("libsql://"):
+        url = "https://" + url[len("libsql://"): ]
+    elif url.startswith("wss://"):
+        url = "https://" + url[len("wss://"): ]
+    elif url.startswith("ws://"):
+        url = "http://" + url[len("ws://"): ]
     return url
 
 
