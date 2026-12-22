@@ -5,7 +5,7 @@ import logging
 from datetime import datetime, timezone
 
 import aiohttp
-import libsql
+import libsql_experimental as libsql
 from aiogram import Dispatcher, F
 from aiogram.filters import Command, CommandObject
 from aiogram.types import Message
