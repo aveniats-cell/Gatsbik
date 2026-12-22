@@ -1,6 +1,7 @@
 import asyncio
 import os
 import re
+import logging
 from datetime import datetime, timezone
 
 import aiohttp
@@ -19,15 +20,38 @@ TURSO_URL = os.getenv("TURSO_URL")
 TURSO_API = os.getenv("TURSO_API")
 CLOUDFLARE = os.getenv("CLOUDFLARE")
 CLOUDFLARE_ACCOUNT_ID = os.getenv("CLOUDFLARE_ACCOUNT_ID")
-ADM_ID = int(os.getenv("ADM_ID", "0"))
+def _read_int_env(name: str, default: int = 0) -> int:
+    raw = os.getenv(name, str(default)).strip()
+    try:
+        return int(raw)
+    except ValueError as exc:
+        raise RuntimeError(f"Переменная {name} должна быть целым числом; получено: {raw!r}") from exc
 
-GROUP_AI = {
-    int(item.strip())
-    for item in os.getenv("GROUP_AI", "").split(",")
-    if item.strip()
-}
 
-MODEL = "@cf/meta/llama-3.2-3b-instruct"
+def _read_int_set_env(name: str) -> set[int]:
+    raw = os.getenv(name, "").strip()
+    values: set[int] = set()
+    if not raw:
+        return values
+    for item in raw.split(","):
+        item = item.strip()
+        if not item:
+            continue
+        try:
+            values.add(int(item))
+        except ValueError as exc:
+            raise RuntimeError(
+                f"Переменная {name}: некорректный ID чата {item!r}. "
+                "Укажи числовые ID через запятую."
+            ) from exc
+    return values
+
+
+ADM_ID = _read_int_env("ADM_ID")
+GROUP_AI = _read_int_set_env("GROUP_AI")
+
+# Llama 3.2 3B была отключена Cloudflare 20.11.2026.
+MODEL = "@cf/google/gemma-4-26b-a4b-it"
 CLOUDFLARE_URL = (
     f"https://api.cloudflare.com/client/v4/accounts/"
     f"{CLOUDFLARE_ACCOUNT_ID}/ai/run/{MODEL}"
@@ -43,8 +67,8 @@ TRIGGER_PATTERN = re.compile(
 )
 
 db = None
-db_lock = asyncio.Lock()
 chat_locks = {}
+logger = logging.getLogger(__name__)
 
 
 # ---------------------------------------------------------------------
@@ -98,6 +122,17 @@ async def init_database():
     """)
 
     db.commit()
+    logger.info("Подключение к Turso установлено, таблицы проверены")
+
+
+def close_database():
+    """Аккуратно закрывает соединение с Turso при остановке бота."""
+    global db
+    if db is not None:
+        try:
+            db.close()
+        finally:
+            db = None
 
 
 def db_execute(query, params=()):
@@ -274,7 +309,7 @@ async def generate_ai(chat_id):
     }
     payload = {
         "messages": messages,
-        "max_tokens": 1024,
+        "max_completion_tokens": 1024,
         "temperature": 0.7,
     }
 
@@ -286,12 +321,18 @@ async def generate_ai(chat_id):
             json=payload,
         ) as response:
             try:
-                data = await response.json()
-            except Exception:
+                data = await response.json(content_type=None)
+            except Exception as exc:
                 body = await response.text()
                 raise RuntimeError(
                     f"Cloudflare вернул не JSON (HTTP {response.status}): "
                     f"{body[:500]}"
+                ) from exc
+
+            if not isinstance(data, dict):
+                raise RuntimeError(
+                    f"Cloudflare вернул неожиданный формат (HTTP {response.status}): "
+                    f"{str(data)[:500]}"
                 )
 
             if response.status != 200 or not data.get("success", True):
@@ -300,10 +341,20 @@ async def generate_ai(chat_id):
                     f"{data}"
                 )
 
-            answer = (data.get("result") or {}).get("response")
+            result = data.get("result") or {}
+            answer = result.get("response") if isinstance(result, dict) else None
+
+            # Резервный разбор OpenAI-совместимого формата ответа.
+            if not answer and isinstance(result, dict):
+                choices = result.get("choices") or []
+                if choices and isinstance(choices[0], dict):
+                    message_data = choices[0].get("message") or {}
+                    if isinstance(message_data, dict):
+                        answer = message_data.get("content")
+
             if not isinstance(answer, str) or not answer.strip():
                 raise RuntimeError(
-                    f"В ответе Cloudflare нет result.response: {data}"
+                    f"В ответе Cloudflare не найден текст ответа: {str(data)[:1000]}"
                 )
 
             return answer.strip()
@@ -383,6 +434,26 @@ async def limit_ai(message: Message, command: CommandObject):
 # Обработчик сообщений
 # ---------------------------------------------------------------------
 
+def split_telegram_text(text: str, limit: int = 3900) -> list[str]:
+    """Разбивает текст по лимиту UTF-16 units Telegram, не разрезая символы."""
+    chunks: list[str] = []
+    current: list[str] = []
+    current_units = 0
+
+    for char in text:
+        units = 2 if ord(char) > 0xFFFF else 1
+        if current and current_units + units > limit:
+            chunks.append("".join(current))
+            current = []
+            current_units = 0
+        current.append(char)
+        current_units += units
+
+    if current:
+        chunks.append("".join(current))
+    return chunks
+
+
 async def ai_handler(message: Message):
     chat_id = message.chat.id
     user = message.from_user
@@ -390,34 +461,33 @@ async def ai_handler(message: Message):
 
     if chat_id not in GROUP_AI:
         return
-    if not is_ai_enabled(chat_id):
-        return
     if not user or user.is_bot:
         return
     if not text or text.startswith("/"):
         return
-
-    # Бот отвечает ТОЛЬКО при наличии одного из триггеров.
     if not TRIGGER_PATTERN.search(text):
         return
 
-    # Списываем лимит только на сообщения с обращением к боту.
-    if not use_daily_limit(user.id):
-        return
+    try:
+        if not is_ai_enabled(chat_id):
+            return
 
-    username = f"@{user.username}" if user.username else user.full_name
-    clean_text = TRIGGER_PATTERN.sub("", text).strip()
-    if not clean_text:
-        clean_text = "Пользователь просто обратился к тебе."
+        # Списываем лимит только на сообщения с обращением к боту.
+        if not use_daily_limit(user.id):
+            return
 
-    user_message = f"{username} (ID: {user.id}): {clean_text}"
+        username = f"@{user.username}" if user.username else user.full_name
+        clean_text = TRIGGER_PATTERN.sub("", text).strip()
+        if not clean_text:
+            clean_text = "Пользователь просто обратился к тебе."
 
-    # Не допускаем параллельного перемешивания истории одного чата.
-    lock = chat_locks.setdefault(chat_id, asyncio.Lock())
-    async with lock:
-        add_history(chat_id, "user", user_message)
+        user_message = f"{username} (ID: {user.id}): {clean_text}"
 
-        try:
+        # Не допускаем параллельного перемешивания истории одного чата.
+        lock = chat_locks.setdefault(chat_id, asyncio.Lock())
+        async with lock:
+            add_history(chat_id, "user", user_message)
+
             async with ChatActionSender(
                 bot=message.bot,
                 chat_id=chat_id,
@@ -427,15 +497,14 @@ async def ai_handler(message: Message):
 
             add_history(chat_id, "assistant", answer)
 
-            # Отправляем ответ частями, не превышая лимит Telegram.
-            for start in range(0, len(answer), 4000):
-                await message.answer(answer[start:start + 4000])
+            for part in split_telegram_text(answer):
+                await message.answer(part)
 
-        except Exception as error:
-            print("AI HANDLER ERROR:", repr(error))
-            await message.answer(
-                "Не получилось связаться с ИИ. Попробуй немного позже."
-            )
+    except Exception:
+        logger.exception("Ошибка обработки AI-сообщения в чате %s", chat_id)
+        await message.answer(
+            "Не получилось связаться с ИИ. Попробуй немного позже."
+        )
 
 
 # ---------------------------------------------------------------------
